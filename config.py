@@ -9,7 +9,9 @@ DIGITS = list(range(1, 10))
 DIGITS_PER_TRIAL = 3
 LANGUAGES = ["hindi", "english"]
 
-TOTAL_TRIALS = 6
+MIN_TRIALS = 3
+MAX_TRIALS = 5
+EARLY_STOP_SCORE = 80
 TEST_EXPIRY_MINUTES = 10
 
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
@@ -23,7 +25,7 @@ GAP_MS = 500
 MP3_BITRATE = "64k"
 
 INSTRUCTION_TEXT = "Listen to the three numbers and press them on your phone keypad in the same order."
-FINISHED_TEXT = "Test completed. Thank you for participating."
+FINISHED_TEXT = "The process is complete."
 
 SCORE_BANDS = [
     (80, "good", "Your hearing in noise looks good. No action needed right now."),

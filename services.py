@@ -11,8 +11,8 @@ from sqlalchemy.orm import Session
 from models import HearingTest, TrialAudio, SessionLocal
 from audio import build_trial_audio
 from config import (
-    DIGITS, DIGITS_PER_TRIAL, LANGUAGES, TOTAL_TRIALS,
-    SCORE_BANDS, INSTRUCTION_TEXT, FINISHED_TEXT
+    DIGITS, DIGITS_PER_TRIAL, LANGUAGES, MIN_TRIALS, MAX_TRIALS,
+    EARLY_STOP_SCORE, SCORE_BANDS
 )
 
 logger = logging.getLogger(__name__)
@@ -22,14 +22,31 @@ class HearingTestService:
     """Service for managing hearing tests."""
 
     @staticmethod
-    def create_test(db: Session, phone: str, call_id: str, language: Optional[str]) -> HearingTest:
+    def handle(db: Session, test_id: Optional[str], user_answer: Optional[str], language: Optional[str],
+               phone: Optional[str], call_id: Optional[str]) -> HearingTest:
+        """
+        One step of the test for the single Bolna endpoint:
+        no test_id starts a test, a test_id with an answer scores the current trial and moves on,
+        and a test_id without digits (or a finished test) returns the current state unchanged.
+        """
+        if not test_id:
+            return HearingTestService.create_test(db, language, phone, call_id)
+
+        test = HearingTestService.get_test(db, test_id)
+        pressed = "".join(char for char in str(user_answer or "") if char.isdigit())
+        if test.is_finished or not pressed:
+            return test
+        return HearingTestService.submit_answer(db, test, pressed)
+
+    @staticmethod
+    def create_test(db: Session, language: Optional[str], phone: Optional[str], call_id: Optional[str]) -> HearingTest:
         """Create a new hearing test with its first trial ready."""
         test = HearingTest(
             id=str(uuid.uuid4()),
             phone=phone,
             call_id=call_id,
-            language=language or random.choice(LANGUAGES),
-            total_trials=TOTAL_TRIALS,
+            language=HearingTestService.normalize_language(language),
+            total_trials=MAX_TRIALS,
             correct_trials=0,
             trials=[]
         )
@@ -38,6 +55,16 @@ class HearingTestService:
         db.commit()
         logger.info(f"Created hearing test {test.id} ({test.language}) for phone {phone}, call {call_id}")
         return test
+
+    @staticmethod
+    def normalize_language(value: Optional[str]) -> str:
+        """Map whatever Bolna passes ('Hindi', 'hi', 'en-IN', 'English') to a recorded language."""
+        value = (value or "").strip().lower()
+        if value.startswith("hi") or "hindi" in value:
+            return "hindi"
+        if value.startswith("en") or "english" in value:
+            return "english"
+        return random.choice(LANGUAGES)
 
     @staticmethod
     def _start_trial(db: Session, test: HearingTest) -> None:
@@ -58,20 +85,21 @@ class HearingTestService:
 
     @staticmethod
     def should_continue(test: HearingTest) -> bool:
-        """Decide whether another trial follows. Replace with the trial-count rules."""
-        return len(test.trials) < test.total_trials
+        """
+        At least MIN_TRIALS, at most MAX_TRIALS. After the minimum, stop early once the
+        score is at or above EARLY_STOP_SCORE; otherwise keep going to confirm the result.
+        """
+        answered = len(test.trials)
+        if answered < MIN_TRIALS:
+            return True
+        if answered >= MAX_TRIALS:
+            return False
+        return test.correct_trials / answered * 100 < EARLY_STOP_SCORE
 
     @staticmethod
-    def submit_answer(db: Session, test_id: str, call_id: str, pressed_digits: str) -> HearingTest:
+    def submit_answer(db: Session, test: HearingTest, pressed: str) -> HearingTest:
         """Score the current trial, then start the next one or finish the test."""
-        test = HearingTestService.get_test(db, test_id)
-        if test.call_id != call_id:
-            raise ValueError(f"Call ID mismatch for test {test_id}")
-        if test.is_finished:
-            raise ValueError(f"Test {test_id} is already finished")
-
         current = test.trials[-1]
-        pressed = "".join(char for char in pressed_digits if char.isdigit())
         is_correct = pressed == current["digits"]
         test.trials = [*test.trials[:-1], {
             **current,
@@ -82,7 +110,7 @@ class HearingTestService:
         if is_correct:
             test.correct_trials += 1
 
-        logger.info(f"Test {test_id} trial {current['trial']}: expected={current['digits']}, "
+        logger.info(f"Test {test.id} trial {current['trial']}: expected={current['digits']}, "
                     f"pressed={pressed}, correct={is_correct}")
 
         if HearingTestService.should_continue(test):
@@ -93,7 +121,7 @@ class HearingTestService:
                 band for band in SCORE_BANDS if test.final_score >= band[0]
             )
             test.is_finished = True
-            logger.info(f"Test {test_id} finished. Score: {test.final_score}, Interpretation: {test.interpretation}")
+            logger.info(f"Test {test.id} finished. Score: {test.final_score}, Interpretation: {test.interpretation}")
 
         db.commit()
         return test
@@ -111,17 +139,6 @@ class HearingTestService:
         if not audio:
             raise LookupError(f"No audio for test {test_id} trial {trial}")
         return audio.mp3
-
-    @staticmethod
-    def instruction(test: HearingTest) -> str:
-        return FINISHED_TEXT if test.is_finished else INSTRUCTION_TEXT
-
-    @staticmethod
-    def delete_test(db: Session, test_id: str) -> None:
-        test = HearingTestService.get_test(db, test_id)
-        db.query(TrialAudio).filter(TrialAudio.test_id == test_id).delete()
-        db.delete(test)
-        db.commit()
 
     @staticmethod
     def cleanup_expired_tests(expiry_minutes: int) -> None:

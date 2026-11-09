@@ -1,34 +1,19 @@
 #!/bin/bash
-# Walks through one Digits-in-Noise test with curl. Needs jq.
+# Walks through one Digits-in-Noise test with curl against the single /hearing-test endpoint. Needs jq.
 # Usage: BASE_URL=https://your-app.onrender.com ./curl_examples.sh
 
 BASE_URL=${BASE_URL:-http://localhost:8000}
-CALL_ID="call_demo_$(date +%s)"
 
-echo "### Start test"
-RESPONSE=$(curl -s -X POST "$BASE_URL/start-hearing-test" \
-  -H "Content-Type: application/json" \
-  -d "{\"phone\": \"+911234567890\", \"call_id\": \"$CALL_ID\", \"language\": \"hindi\"}")
+echo "### First call: start the test"
+RESPONSE=$(curl -s -X POST "$BASE_URL/hearing-test" -H "Content-Type: application/json" -d '{"language": "hindi"}')
 echo "$RESPONSE" | jq .
-
 TEST_ID=$(echo "$RESPONSE" | jq -r '.test_id')
-AUDIO_URL=$(echo "$RESPONSE" | jq -r '.audio_url')
-DIGITS=$(echo "$RESPONSE" | jq -r '.expected_digits')
 
-echo "### Download trial audio to trial_1.mp3"
-curl -s -o trial_1.mp3 "$AUDIO_URL" && ls -l trial_1.mp3
-
-while true; do
-  echo "### Submit $DIGITS"
-  RESPONSE=$(curl -s -X POST "$BASE_URL/submit-answer" \
-    -H "Content-Type: application/json" \
-    -d "{\"test_id\": \"$TEST_ID\", \"call_id\": \"$CALL_ID\", \"pressed_digits\": \"$DIGITS\"}")
+while [ "$(echo "$RESPONSE" | jq -r '.is_finished')" != "true" ]; do
+  # A real caller types what they hear; here we cheat and read the answer from the debug endpoint.
+  DIGITS=$(curl -s "$BASE_URL/test-status/$TEST_ID" | jq -r '.trials[-1].digits')
+  echo "### Answer $DIGITS"
+  RESPONSE=$(curl -s -X POST "$BASE_URL/hearing-test" -H "Content-Type: application/json" \
+    -d "{\"test_id\": \"$TEST_ID\", \"user_answer\": \"$DIGITS\"}")
   echo "$RESPONSE" | jq .
-  [ "$(echo "$RESPONSE" | jq -r '.is_finished')" = "true" ] && break
-  DIGITS=$(echo "$RESPONSE" | jq -r '.next_expected_digits')
 done
-
-echo "### Final result"
-curl -s -X POST "$BASE_URL/get-test-result" \
-  -H "Content-Type: application/json" \
-  -d "{\"test_id\": \"$TEST_ID\"}" | jq .

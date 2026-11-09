@@ -13,14 +13,14 @@ from main import app
 client = TestClient(app)
 
 
-def start(**extra):
-    response = client.post("/start-hearing-test", json={"phone": "+911234567890", "call_id": "call_1", **extra})
+def call(**body):
+    response = client.post("/hearing-test", json=body)
     assert response.status_code == 200, response.text
     return response.json()
 
 
-def submit(test_id, pressed, call_id="call_1"):
-    return client.post("/submit-answer", json={"test_id": test_id, "call_id": call_id, "pressed_digits": pressed})
+def expected_digits(test_id):
+    return client.get(f"/test-status/{test_id}").json()["trials"][-1]["digits"]
 
 
 def fetch_audio(url):
@@ -31,43 +31,73 @@ def fetch_audio(url):
     return AudioSegment.from_file(io.BytesIO(response.content), format="mp3")
 
 
-def test_full_session_scores_triplets_and_avoids_reused_files():
-    first = start(language="hindi")
-    assert first["trial"] == 1
+def run_test(answers, language="Hindi"):
+    """Play a test answering right/wrong per trial; returns every response."""
+    response = call(language=language)
+    responses = [response]
+    for answer in answers:
+        assert not response["is_finished"]
+        digits = expected_digits(response["test_id"])
+        pressed = {"right": digits, "spaced": " ".join(digits), "wrong": digits[::-1]}[answer]
+        response = call(test_id=response["test_id"], user_answer=pressed)
+        responses.append(response)
+    return responses
+
+
+def test_first_call_returns_audio_without_answer():
+    first = call(language="Hindi")
+    assert first["trial"] == 1 and not first["is_finished"]
     assert first["language"] == "hindi"
-    digits = first["expected_digits"]
-    assert len(digits) == 3 and len(set(digits)) == 3 and "0" not in digits
+    assert "expected_digits" not in first
+    assert first["last_answer_correct"] is None
     assert len(fetch_audio(first["audio_url"])) > 1000
+    digits = expected_digits(first["test_id"])
+    assert len(digits) == 3 and len(set(digits)) == 3 and "0" not in digits
 
-    test_id, expected, results = first["test_id"], digits, []
-    answers = ["right", "wrong", "right", "spaced", "right", "wrong"]
-    for number, answer in enumerate(answers, start=1):
-        pressed = {"right": expected, "spaced": " ".join(expected), "wrong": expected[::-1]}[answer]
-        body = submit(test_id, pressed).json()
-        assert body["answered_trial"] == number
-        assert body["correct"] is (answer != "wrong")
-        results.append(body)
-        if not body["is_finished"]:
-            assert body["next_trial"] == number + 1
-            fetch_audio(body["next_audio_url"])
-            expected = body["next_expected_digits"]
 
-    final = results[-1]
-    assert final["is_finished"] and final["next_audio_url"] is None
-    assert final["final_score"] == 66.7
-    assert final["interpretation"] == "mild_difficulty"
+def test_stops_after_three_when_all_correct():
+    responses = run_test(["right", "spaced", "right"])
+    final = responses[-1]
+    assert final["is_finished"] and final["audio_url"] is None
+    assert final["message"] == "The process is complete."
+    assert final["trials_completed"] == 3 and final["hearing_score"] == 100.0
+    assert final["interpretation"] == "good" and final["recommendation"]
 
-    result = client.post("/get-test-result", json={"test_id": test_id}).json()
-    assert result["correct_trials"] == 4 and len(result["trials"]) == 6
-    files = [path for trial in result["trials"] for path in trial["files"]]
+
+def test_continues_to_five_when_not_clearly_good():
+    responses = run_test(["right", "wrong", "right", "right", "wrong"])
+    assert [r["trial"] for r in responses[:-1]] == [1, 2, 3, 4, 5]
+    assert [r["last_answer_correct"] for r in responses[1:]] == [True, False, True, True, False]
+    for response in responses[:-1]:
+        fetch_audio(response["audio_url"])
+    final = responses[-1]
+    assert final["is_finished"] and final["trials_completed"] == 5
+    assert final["hearing_score"] == 60.0 and final["interpretation"] == "mild_difficulty"
+
+    trials = client.get(f"/test-status/{final['test_id']}").json()["trials"]
+    files = [path for trial in trials for path in trial["files"]]
     assert len(files) == len(set(files))
-    assert all(path.lower().startswith(f"{trial['digits'][i]}_hindi") for trial in result["trials"] for i, path in enumerate(trial["files"]))
-
-    assert submit(test_id, "123").status_code == 400
+    assert all(path.lower().startswith(f"{trial['digits'][i]}_hindi") for trial in trials for i, path in enumerate(trial["files"]))
 
 
-def test_rejects_wrong_call_and_unknown_test():
-    first = start()
-    assert submit(first["test_id"], "123", call_id="other").status_code == 400
-    assert submit("missing", "123").status_code == 404
+def test_poor_score_needs_doctor():
+    final = run_test(["wrong"] * 5, language="english")[-1]
+    assert final["is_finished"] and final["hearing_score"] == 0.0
+    assert final["interpretation"] == "needs_doctor" and final["language"] == "english"
+
+
+def test_call_without_answer_replays_current_trial_and_finished_test_is_stable():
+    first = call(language="en")
+    again = call(test_id=first["test_id"])
+    assert again["trial"] == 1 and again["audio_url"] == first["audio_url"]
+
+    final = run_test(["right"] * 3)[-1]
+    assert call(test_id=final["test_id"], user_answer="123") == final
+
+
+def test_numeric_answer_and_unknown_test():
+    first = call(language="hindi")
+    digits = expected_digits(first["test_id"])
+    assert call(test_id=first["test_id"], user_answer=int(digits))["last_answer_correct"] is True
+    assert client.post("/hearing-test", json={"test_id": "missing", "user_answer": "123"}).status_code == 404
     assert client.get("/audio/missing/1.mp3").status_code == 404
